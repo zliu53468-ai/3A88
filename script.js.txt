@@ -1,0 +1,275 @@
+/*******************************
+ * 百家樂 AI（持久化 + 暖啟動 + 下注建議 + 匯入匯出 + 分段訓練）
+ *******************************/
+
+// ==== UI 元素取得 ====
+const loginContainer = document.querySelector('.login-container');
+const passwordInput  = document.getElementById('password-input');
+const loginBtn       = document.getElementById('login-btn');
+const loginStatusEl  = document.getElementById('login-status');
+const appContainer   = document.querySelector('.app-container');
+
+const historyEl  = document.getElementById('history');
+const probBEl    = document.getElementById('prob-B');
+const probPEl    = document.getElementById('prob-P');
+const probTEl    = document.getElementById('prob-T');
+const suggestionEl = document.getElementById('suggestion');
+
+const btnB = document.getElementById('btn-B');
+const btnP = document.getElementById('btn-P');
+const btnT = document.getElementById('btn-T');
+const btnUndo = document.getElementById('btn-undo');
+const btnReset = document.getElementById('btn-reset');
+
+const currentCapitalEl = document.getElementById('current-capital');
+const currentStakeEl   = document.getElementById('current-stake');
+const lossStreakEl     = document.getElementById('loss-streak');
+
+const setCapital5000Btn  = document.getElementById('set-capital-5000');
+const setCapital10000Btn = document.getElementById('set-capital-10000');
+const setCapital20000Btn = document.getElementById('set-capital-20000');
+const setCapital30000Btn = document.getElementById('set-capital-30000');
+const setCapital40000Btn = document.getElementById('set-capital-40000');
+const setCapital50000Btn = document.getElementById('set-capital-50000');
+
+const btnWin  = document.getElementById('btn-win');
+const btnLose = document.getElementById('btn-lose');
+
+// 匯入/匯出
+const historyInputTextarea = document.getElementById('history-input-textarea');
+const btnImportText = document.getElementById('btn-import-text');
+const btnImportFile = document.getElementById('btn-import-file');
+const fileInput      = document.getElementById('file-input');
+const btnExportHistory = document.getElementById('btn-export-history');
+const btnExportFull    = document.getElementById('btn-export-full');
+
+// 模擬/重訓
+const btnSimulate = document.getElementById('btn-simulate');
+const btnRetrain  = document.getElementById('btn-retrain');
+
+// ==== 全域狀態 ====
+let gameHistory = [];
+let aiPredictor = null;
+let initialCapital = 10000;
+let currentCapital = initialCapital;
+let baseStake = 0;
+let lastStake = 0;
+let lossStreak = 0;
+let isReadyToPredict = false;
+let trainingAbort = false;
+
+// ==== 常數 ====
+const INITIAL_TRAINING_ITERS = 20000;
+const INCREMENTAL_ITERS      = 4000;
+const CHUNK_ITERS            = 500;
+const THRESHOLD_BP           = 0.07; // 只看莊/閒差距≥7%
+
+// localStorage Keys
+const LS = {
+  MODEL:   'bacc_ai_model_v1',
+  HISTORY: 'bacc_ai_history_v1',
+  META:    'bacc_ai_meta_v1'
+};
+
+// 內建預載牌路
+const PRELOADED_HISTORY_DATA = `P P T B T B P B P P B B T B B P B B P B B T P B B T P B P B P B B T P T B B P P B P B P T P B B B P B B B B P P P B P B P B P B T P B B P B P T B B P B B P T T B P B B P P B P B P T P B P B P T T B P B B P B B P T T B P B B B B B P P B P B B P P P P P P B B T B T B P P P B P B P B P B T P B B P B B B P P B B P B B T P T B B P B P B P B B P B P T T B B B B P B B B P B T P P B B B P P P B P B P P P B P T B P B T B P B P P P P B P B P B T T B P B B P P P B P B T B P B P B P T P B B P B B P T B P T B B B P T B B P B B P T B B P B P B T B B P P B B P T P P B P B B B B P B P B B T P B P B T T B P P B P P B B P B P T P P P P B B B B B P B P B P B B P B P P B B T P B P B P B B B P B P B P T B P B P T B B P B B P P P B B P B T B T B P B P T P B B P P P B P B P B B T P`;
+
+// ==== 小工具 ====
+const setStatus = (msg) => (suggestionEl.innerHTML = msg);
+const log = (...a) => console.log('[AI]', ...a);
+
+function debounce(fn, ms = 300){
+  let t = null;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+}
+
+// ==== 資料處理 ====
+function makeDataset(history, inputSize = 4){
+  const ds = [];
+  for (let i = 0; i < history.length - inputSize; i++){
+    const x = history.slice(i, i + inputSize);
+    const y = history[i + inputSize];
+    const input = x.map(r => r === 'B' ? 1 : r === 'P' ? 0 : 0.5);
+    let output;
+    if (y === 'B') output = [1,0,0];
+    else if (y === 'P') output = [0,1,0];
+    else output = [0,0,1];
+    ds.push({ input, output });
+  }
+  return ds;
+}
+
+// 分段訓練（不阻塞 UI）
+function trainInChunks(nn, data, totalIters, chunkIters, onProgress, onDone){
+  let done = 0;
+  function step(){
+    if (trainingAbort){ trainingAbort = false; onDone && onDone(); return; }
+    const remain = totalIters - done;
+    if (remain <= 0){ onDone && onDone(); return; }
+    const iters = Math.min(remain, chunkIters);
+    nn.train(data, { iterations: iters, errorThresh: 0.005, learningRate: 0.03, log: false });
+    done += iters;
+    onProgress && onProgress(done, totalIters);
+    if (done < totalIters){
+      (typeof requestIdleCallback === 'function')
+        ? requestIdleCallback(step, { timeout: 50 })
+        : setTimeout(step, 0);
+    } else {
+      onDone && onDone();
+    }
+  }
+  step();
+}
+
+// ==== 資本控制 ====
+function setInitialCapital(amount){
+  initialCapital = amount;
+  currentCapital = initialCapital;
+  baseStake = initialCapital * 0.05;
+  lastStake = baseStake;
+  lossStreak = 0;
+  updateUI();
+}
+function calculateStake(){
+  const stakes = [0.05, 0.15, 0.3, 0.5];
+  return lossStreak < stakes.length ? initialCapital * stakes[lossStreak] : 0;
+}
+
+// ==== 安全讀取輸出 ====
+function readOutputAsArray(out){
+  let arr;
+  if (Array.isArray(out)) arr = out.slice(0,3);
+  else if (out && typeof out === 'object') arr = Object.values(out).slice(0,3);
+  else return { probs:[1/3,1/3,1/3], degenerate:true };
+
+  arr = arr.map(v => Number.isFinite(+v) ? +v : 0);
+  const sum = arr.reduce((a,b)=>a+b,0);
+  if (sum > 0) return { probs:[arr[0]/sum, arr[1]/sum, arr[2]/sum], degenerate:false };
+  return { probs:[1/3,1/3,1/3], degenerate:true };
+}
+
+// ==== 下注建議（只看莊/閒差距） ====
+function renderAiBetSuggestion(probB, probP, probT, opts = {}){
+  const stake = typeof opts.stake === 'number' ? opts.stake : null;
+  const diff  = Math.abs(probB - probP);
+
+  const pctB = (probB*100).toFixed(2);
+  const pctP = (probP*100).toFixed(2);
+  const pctT = (probT*100).toFixed(2);
+
+  if (!(probB + probP + probT > 0)){
+    suggestionEl.innerHTML = '輸出過低，暫以均分（觀望）';
+    return;
+  }
+
+  if (diff >= THRESHOLD_BP){
+    const side = probB > probP ? '莊' : '閒';
+    const gap = (diff*100).toFixed(2);
+    const sidePct = (Math.max(probB,probP)*100).toFixed(2);
+    suggestionEl.innerHTML = `
+      <div>莊家 ${pctB}% / 閒家 ${pctP}% / 和局 ${pctT}%</div>
+      <div style="margin-top:6px;font-weight:700;">
+        下注建議：<span style="padding:2px 8px;border-radius:10px;box-shadow:0 0 10px rgba(0,255,231,.55);">${side}</span>
+        （優勢 ${gap}%｜${side} 機率 ${sidePct}%）
+        ${stake !== null ? ｜建議下注金額：${stake.toFixed(2)} : ''}
+      </div>
+    `;
+  } else {
+    suggestionEl.innerHTML = `
+      <div>莊家 ${pctB}% / 閒家 ${pctP}% / 和局 ${pctT}%</div>
+      <div style="margin-top:6px;font-weight:700;">下注建議：觀望（莊/閒差距 < 7%）</div>
+    `;
+  }
+}
+
+// ==== 預測 ====
+function predictNextResult(){
+  if (!aiPredictor){
+    probBEl.textContent = probPEl.textContent = probTEl.textContent = '—';
+    setStatus('AI 模組尚未載入');
+    currentStakeEl.textContent = (calculateStake() || 0).toFixed(2);
+    return;
+  }
+  if (!isReadyToPredict){
+    probBEl.textContent = probPEl.textContent = probTEl.textContent = '—';
+    setStatus('AI 訓練中…請稍候');
+    currentStakeEl.textContent = (calculateStake() || 0).toFixed(2);
+    return;
+  }
+  if (gameHistory.length < 4){
+    probBEl.textContent = probPEl.textContent = probTEl.textContent = '—';
+    setStatus('請累積至少 4 局紀錄');
+    currentStakeEl.textContent = (calculateStake() || 0).toFixed(2);
+    return;
+  }
+
+  lastStake = calculateStake();
+  currentStakeEl.textContent = lastStake.toFixed(2);
+
+  if (gameHistory.length <= 15){
+    probBEl.textContent = probPEl.textContent = probTEl.textContent = '—';
+    setStatus(`累計局數 ${gameHistory.length} 局，建議觀望`);
+    return;
+  }
+
+  const input = gameHistory.slice(-4).map(r => r === 'B' ? 1 : r === 'P' ? 0 : 0.5);
+  let out;
+  try {
+    out = aiPredictor.run(input);
+  } catch (e){
+    log('run() error', e);
+    setStatus('模型輸出異常');
+    return;
+  }
+
+  const { probs:[probB, probP, probT], degenerate } = readOutputAsArray(out);
+  probBEl.textContent = (probB*100).toFixed(2);
+  probPEl.textContent = (probP*100).toFixed(2);
+  probTEl.textContent = (probT*100).toFixed(2);
+
+  if (degenerate) suggestionEl.innerHTML = '輸出過低，暫以均分（觀望）';
+  else renderAiBetSuggestion(probB, probP, probT, { stake: lastStake });
+}
+
+// ==== UI 操作 ====
+function handleWin(){ currentCapital += lastStake; lossStreak = 0; lastStake = calculateStake(); updateUI(); }
+function handleLose(){ currentCapital -= lastStake; lossStreak++;   lastStake = calculateStake(); updateUI(); }
+
+function handleResult(result){
+  gameHistory.push(result);
+  saveHistoryDebounced();
+  updateUI();
+  incrementalTrainWithSession();
+}
+function handleUndo(){
+  if (gameHistory.length){
+    gameHistory.pop();
+    saveHistoryDebounced();
+    updateUI();
+  }
+}
+function handleReset(){
+  gameHistory = [];
+  lossStreak = 0;
+  currentCapital = initialCapital;
+  lastStake = baseStake;
+  saveHistoryDebounced();
+  updateUI();
+}
+function updateUI(){
+  historyEl.textContent = gameHistory.length ? gameHistory.join(' ') : '—';
+  currentCapitalEl.textContent = currentCapital.toFixed(2);
+  lossStreakEl.textContent = lossStreak;
+  predictNextResult();
+}
+function handleCapitalButtonClick(e){
+  document.querySelectorAll('.button-group.capital-buttons .neon-btn').forEach(btn => btn.classList.remove('active'));
+  e.target.classList.add('active');
+  setInitialCapital(parseInt(e.target.textContent.replace(/,/g,''),10));
+}
+
+// ==== 匯入 ====
+function importHistory(newHistoryArray){
+  const clean = newHistoryArray.filter(x => ['B','P','T'].includes(x));
+  const combined = [...gameHistory, ...clean];
+  gameHistor
